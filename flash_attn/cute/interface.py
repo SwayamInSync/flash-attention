@@ -345,6 +345,15 @@ def _flash_attn_fwd(
         aux_scalars: Runtime scalar captures used by score_mod or mask_mod.
     """
     aux_scalars = tuple(aux_scalars) if aux_scalars else None
+    # `max_seqlen_q`/`max_seqlen_k` are documented as Python ints, but some callers (e.g.
+    # the transformers varlen path in eager mode) pass them as 0-dim GPU tensors. If left as
+    # tensors they propagate into values used to build the compile-cache key, which then holds
+    # a tensor and misses on every call -> the kernel is recompiled every step. Coerce to int.
+    if not is_fake_mode():
+        if isinstance(max_seqlen_q, torch.Tensor):
+            max_seqlen_q = int(max_seqlen_q)
+        if isinstance(max_seqlen_k, torch.Tensor):
+            max_seqlen_k = int(max_seqlen_k)
     q, k, v, qv = [maybe_contiguous(t) for t in (q, k, v, qv)]
     assert q is not None or qv is not None
     assert v is not None
@@ -1292,6 +1301,13 @@ def _flash_attn_bwd(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     aux_scalars = tuple(aux_scalars) if aux_scalars else None
     arch = _get_device_arch()
+    # See `_flash_attn_fwd`: coerce tensor `max_seqlen_*` to int so seqlen-derived entries of
+    # the compile-cache key stay Python scalars and don't trigger a recompile on every call.
+    if not is_fake_mode():
+        if isinstance(max_seqlen_q, torch.Tensor):
+            max_seqlen_q = int(max_seqlen_q)
+        if isinstance(max_seqlen_k, torch.Tensor):
+            max_seqlen_k = int(max_seqlen_k)
     assert arch // 10 in [9, 10, 11, 12], "Unsupported compute capability. Supported: 9.x, 10.x, 11.x, 12.x"
     sparse_q = None
     if block_sparse_tensors is not None and arch // 10 == 9:

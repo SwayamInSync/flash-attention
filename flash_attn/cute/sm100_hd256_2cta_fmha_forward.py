@@ -33,6 +33,41 @@ from flash_attn.cute.utils import ex2_emulation_2
 from flash_attn.cute.utils import AuxData
 
 
+def _grouped_qkv_strides(tensor: cute.Tensor, rank: int, h_r: Int32, is_q: bool, is_varlen: bool):
+    """Real strides for the ``(s, ((h_r, h_k), b))`` view of a Q/K/V tensor.
+
+    Reads strides from the *actual* input layout (which may be non-contiguous) splitting the head dim into
+    ``(h_r, h_k)`` with ``h_r`` inner (per-head stride) and ``h_k`` outer (per-head stride * h_r).
+    For Q this head split matches the backward's ``_as_bshkrd_tensor``
+    (``sm100_hd256_2cta_fmha_backward.py``). For K/V (``is_q=False``) the query-replication head is
+    broadcast with stride 0, matching *this* forward kernel's original GQA layout (the h_r query
+    heads in a group share one KV head). Accepts ``(B, S, H, D)`` (rank 4), varlen
+    ``(S, H, D)`` (rank 3), and legacy ``(B, S, H_k, H_r, D)`` (rank 5) inputs; the ``D`` mode is
+    always contiguous (stride 1) and handled by the caller.
+    """
+    if cutlass.const_expr(rank == 5):
+        # (B, S, H_k, H_r, D)
+        s_stride = tensor.stride[1]
+        hk_stride = tensor.stride[2]
+        hr_stride = tensor.stride[3] if cutlass.const_expr(is_q) else 0
+        b_stride = 0 if cutlass.const_expr(is_varlen) else tensor.stride[0]
+    elif cutlass.const_expr(rank == 4):
+        # (B, S, H, D)
+        s_stride = tensor.stride[1]
+        head_stride = tensor.stride[2]
+        hr_stride = head_stride if cutlass.const_expr(is_q) else 0
+        hk_stride = head_stride * h_r if cutlass.const_expr(is_q) else head_stride
+        b_stride = tensor.stride[0]
+    else:
+        # rank == 3, varlen (S, H, D)
+        s_stride = tensor.stride[0]
+        head_stride = tensor.stride[1]
+        hr_stride = head_stride if cutlass.const_expr(is_q) else 0
+        hk_stride = head_stride * h_r if cutlass.const_expr(is_q) else head_stride
+        b_stride = 0
+    return s_stride, hr_stride, hk_stride, b_stride
+
+
 class BlackwellFusedMultiHeadAttentionForward:
     def __init__(
         self,
@@ -294,14 +329,15 @@ class BlackwellFusedMultiHeadAttentionForward:
             else (k_tensor.shape[0] if cum_seqlen_k is not None else s_k64)
         )
         stride_b_qo = h_r64 * h_k64 * s_q64 * d64 if cum_seqlen_q is None else 0
-        stride_b_kv = h_k64 * s_k64 * d64 if cum_seqlen_k is None else 0
         b_lse = b64 if cum_seqlen_q is None else 1
         stride_b_lse = h_r64 * h_k64 * s_lse64 if cum_seqlen_q is None else 0
 
-        # (s, d, ((h_r, h_k), b))
+        q_s_stride, q_hr_stride, q_hk_stride, q_b_stride = _grouped_qkv_strides(
+            q_tensor, q_rank, h_r, is_q=True, is_varlen=cum_seqlen_q is not None
+        )
         q_layout = cute.make_layout(
             (s_q_total, d, ((h_r, h_k), b)),
-            stride=(d64 * h_r64 * h_k64, 1, ((d64, d64 * h_r64), stride_b_qo)),
+            stride=(q_s_stride, 1, ((q_hr_stride, q_hk_stride), q_b_stride)),
         )
         q = cute.make_tensor(q_tensor.iterator, q_layout)
         if cutlass.const_expr(mPageTable is not None):
@@ -326,16 +362,21 @@ class BlackwellFusedMultiHeadAttentionForward:
             )
             page_table = cute.make_tensor(mPageTable.iterator, page_table_layout)
         else:
-            # (s, d, ((h_r, h_k), b)), 0-stride for h_r to broadcast
+            k_s_stride, k_hr_stride, k_hk_stride, k_b_stride = _grouped_qkv_strides(
+                k_tensor, k_rank, h_r, is_q=False, is_varlen=cum_seqlen_k is not None
+            )
             k_layout = cute.make_layout(
                 (s_k_total, d, ((h_r, h_k), b)),
-                stride=(d64 * h_k64, 1, ((0, d64), stride_b_kv)),
+                stride=(k_s_stride, 1, ((k_hr_stride, k_hk_stride), k_b_stride)),
             )
             k = cute.make_tensor(k_tensor.iterator, k_layout)
-            # (d, s, ((h_r, h_k), b)), 0-stride for h_r to broadcast
+            
+            v_s_stride, v_hr_stride, v_hk_stride, v_b_stride = _grouped_qkv_strides(
+                v_tensor, k_rank, h_r, is_q=False, is_varlen=cum_seqlen_k is not None
+            )
             v_layout = cute.make_layout(
                 (d, s_k_total, ((h_r, h_k), b)),
-                stride=(1, d64 * h_k64, ((0, d64), stride_b_kv)),
+                stride=(1, v_s_stride, ((v_hr_stride, v_hk_stride), v_b_stride)),
             )
             v = cute.make_tensor(v_tensor.iterator, v_layout)
             page_table = None
